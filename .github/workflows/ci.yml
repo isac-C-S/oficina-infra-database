@@ -1,0 +1,71 @@
+name: Terraform CI
+on:
+  pull_request:
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+    inputs:
+      bootstrap_state:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  monitor-validation:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate monitoring privilege and credential guards without a database
+        run: python -m unittest discover -s scripts -p 'test_*.py'
+  validate:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        root: ["local/postgres", "cloud/database"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.1
+      - name: Check format
+        run: terraform fmt -check -recursive
+      - name: Initialize without backend
+        run: terraform -chdir=${{ matrix.root }} init -backend=false -input=false
+      - name: Validate configuration
+        run: terraform -chdir=${{ matrix.root }} validate -no-color
+  deploy-cloud:
+    needs: [validate, monitor-validation]
+    if: >-
+      vars.AWS_TERRAFORM_CD_ENABLED == 'true' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/cloud-terraform.yml
+    with:
+      component: oficina-infra-database
+      source_directory: '.'
+      stack: database
+      environment: ${{ github.ref == 'refs/heads/main' && 'prod' || 'dev' }}
+      bootstrap_state: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_state || false }}
+
+  deploy-local:
+    needs: [validate, monitor-validation]
+    if: >-
+      vars.LOCAL_CD_ENABLED == 'true' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
+    runs-on: [self-hosted, Windows, X64, oficina-fase3]
+    timeout-minutes: 20
+    concurrency:
+      group: oficina-fase3-local-database
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Plan and update existing isolated local database
+        shell: powershell
+        run: python scripts/deploy_local_terraform.py --apply
